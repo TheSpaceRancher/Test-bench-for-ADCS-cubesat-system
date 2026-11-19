@@ -19,31 +19,41 @@ from openpyxl.utils import get_column_letter
 
 
 FIELDS = [
-    "t_ms", "Bx_uT", "By_uT", "Bz_uT",
+    "Bx_uT", "By_uT", "Bz_uT",
     "dBx_uT_s", "dBy_uT_s", "dBz_uT_s",
-    "I_X_est_prom_A", "I_Y_est_prom_A", "duty_X", "duty_Y", "seq",
+    "I_X_A", "I_Y_A",
 ]
 MAX_L298N_CURRENT_A = 2.0
 
 def parse_data_line(line: str) -> Optional[Dict[str, float]]:
-    if not line.startswith("DATOS:"):
+    line = line.strip().lstrip("\ufeff")
+    if not line.upper().startswith("DATOS"):
         return None
+    if ":" not in line:
+        return None
+    raw_fields = line.split(":", 1)[1].strip()
     values: Dict[str, float] = {}
-    for token in line[len("DATOS:"):].strip().split(","):
+    for token in raw_fields.replace(";", ",").split(","):
+        token = token.strip()
         if "=" not in token:
             continue
         key, raw_value = token.split("=", 1)
+        key = key.strip()
+        raw_value = raw_value.strip()
         try:
-            values[key.strip()] = float(raw_value.strip())
-        except ValueError:
+            number = float(raw_value)
+        except (TypeError, ValueError):
             return None
+        if not np.isfinite(number):
+            return None
+        values[key] = number
     if not all(field in values for field in FIELDS):
         return None
-    values["I_X_est_prom_A"] = min(
-        max(values["I_X_est_prom_A"], 0.0), MAX_L298N_CURRENT_A
+    values["I_X_A"] = min(
+        max(values["I_X_A"], -MAX_L298N_CURRENT_A), MAX_L298N_CURRENT_A
     )
-    values["I_Y_est_prom_A"] = min(
-        max(values["I_Y_est_prom_A"], 0.0), MAX_L298N_CURRENT_A
+    values["I_Y_A"] = min(
+        max(values["I_Y_A"], -MAX_L298N_CURRENT_A), MAX_L298N_CURRENT_A
     )
     return values
 
@@ -56,12 +66,20 @@ def serial_reader(
 ) -> None:
     try:
         with serial.Serial(serial_port, baud_rate, timeout=0.5) as connection:
+            samples.put({
+                "_reader_status": f"SERIAL CONECTADO: {serial_port} @ {baud_rate} baudios"
+            })
             while not stop_event.is_set():
                 line = connection.readline().decode("utf-8", errors="replace").strip()
                 if line:
                     sample = parse_data_line(line)
                     if sample is not None:
                         samples.put(sample)
+                    elif line.upper().startswith("DATOS"):
+                        samples.put({
+                            "_reader_warning":
+                            f"TRAMA DATOS INVALIDA: {line[:160]}"
+                        })
     except (serial.SerialException, OSError) as error:
         samples.put({"_reader_error": str(error)})
 
@@ -88,22 +106,18 @@ def add_excel_charts(workbook: Workbook) -> None:
     chart_specs = [
         ("Campo magnetico", ["Bx_uT", "By_uT", "Bz_uT"], "uT"),
         ("Derivada del campo", ["dBx_uT_s", "dBy_uT_s", "dBz_uT_s"], "uT/s"),
-        ("Corriente estimada", ["I_X_est_prom_A", "I_Y_est_prom_A"], "A"),
+        ("Corriente estimada", ["I_X_A", "I_Y_A"], "A"),
     ]
     for offset, (title, names, y_title) in enumerate(chart_specs):
         chart = LineChart()
         chart.title = title
         chart.y_axis.title = y_title
-        chart.x_axis.title = "Tiempo (ms)"
+        chart.x_axis.title = "Muestra"
         chart.height = 7
         chart.width = 14
         for name in names:
             data = Reference(sheet, min_col=columns[name], min_row=1, max_row=last_row)
             chart.add_data(data, titles_from_data=True)
-        categories = Reference(
-            sheet, min_col=columns["t_ms"], min_row=2, max_row=last_row
-        )
-        chart.set_categories(categories)
         sheet.add_chart(chart, f"A{last_row + 3 + offset * 16}")
 
 
@@ -192,6 +206,7 @@ def main() -> None:
     sheet = None
     output_path: Optional[Path] = None
     saved_count = 0
+    received_count = 0
 
     figure = plt.figure(figsize=(13, 8))
     figure.subplots_adjust(bottom=0.14, left=0.03, right=0.98, wspace=0.12)
@@ -215,7 +230,7 @@ def main() -> None:
     scene.set_ylabel("Marco terrestre Y")
     scene.set_zlabel("Marco terrestre Z")
 
-    status = figure.text(0.5, 0.02, "GRABACION DETENIDA", ha="center")
+    status = figure.text(0.5, 0.02, "ESPERANDO DATOS SERIAL...", ha="center")
     start_axis = figure.add_axes((0.25, 0.045, 0.20, 0.045))
     stop_axis = figure.add_axes((0.55, 0.045, 0.20, 0.045))
     start_button = Button(start_axis, "Comenzar a grabar")
@@ -251,14 +266,30 @@ def main() -> None:
     stop_button.on_clicked(stop_recording)
 
     def update(_frame: int):
-        nonlocal saved_count
+        nonlocal saved_count, received_count
         try:
             while True:
                 sample = samples.get_nowait()
+                if "_reader_status" in sample:
+                    if not recording:
+                        status.set_text(sample["_reader_status"])
+                        status.set_color("green")
+                    continue
+                if "_reader_warning" in sample:
+                    if not recording:
+                        status.set_text(sample["_reader_warning"])
+                        status.set_color("orange")
+                    continue
                 if "_reader_error" in sample:
                     status.set_text(f"ERROR SERIAL: {sample['_reader_error']}")
                     status.set_color("red")
                     continue
+                received_count += 1
+                if not recording:
+                    status.set_text(
+                        f"DATOS RECIBIDOS: {received_count}"
+                    )
+                    status.set_color("green")
                 for field in FIELDS:
                     history[field].append(sample[field])
                 if recording and sheet is not None and workbook is not None and output_path:
@@ -282,39 +313,34 @@ def main() -> None:
                 history["dBz_uT_s"][-1],
             ])
             magnitude = np.linalg.norm(measured_field)
+            received_sample = {
+                field: history[field][-1]
+                for field in ("I_X_A", "I_Y_A")
+            }
+            numeric_panel.clear()
+            numeric_panel.axis("off")
+            numeric_panel.text(
+                0.0, 0.98,
+                "DATOS DEL SATELITE\n\n"
+                "MAGNETOMETRO\n"
+                f"Bx: {measured_field[0]:.3f} uT\n"
+                f"By: {measured_field[1]:.3f} uT\n"
+                f"Bz: {measured_field[2]:.3f} uT\n"
+                f"|B|: {magnitude:.3f} uT\n\n"
+                "DERIVADA dB/dt\n"
+                f"dBx/dt: {displayed_derivative[0]:.3f} uT/s\n"
+                f"dBy/dt: {displayed_derivative[1]:.3f} uT/s\n"
+                f"dBz/dt: {displayed_derivative[2]:.3f} uT/s\n\n"
+                "CORRIENTE ESTIMADA\n"
+                f"MT-X: {received_sample['I_X_A']:.3f} A\n"
+                f"MT-Y: {received_sample['I_Y_A']:.3f} A\n\n"
+                "B fijo: naranja\n"
+                "X rojo | Y verde | Z azul\n",
+                va="top", family="monospace", fontsize=9,
+            )
             if magnitude > 1e-6:
                 rotation = rotation_from_vectors(measured_field, earth_field)
                 draw_satellite(scene, rotation, earth_field)
-                numeric_panel.clear()
-                numeric_panel.axis("off")
-                received_sample = {
-                    field: history[field][-1]
-                    for field in (
-                        "t_ms", "Bx_uT", "By_uT", "Bz_uT",
-                        "dBx_uT_s", "dBy_uT_s", "dBz_uT_s",
-                        "I_X_est_prom_A", "I_Y_est_prom_A",
-                    )
-                }
-                numeric_panel.text(
-                    0.0, 0.98,
-                    "DATOS DEL SATELITE\n\n"
-                    f"Tiempo: {received_sample['t_ms']:.0f} ms\n\n"
-                    "MAGNETOMETRO\n"
-                    f"Bx: {measured_field[0]:.3f} uT\n"
-                    f"By: {measured_field[1]:.3f} uT\n"
-                    f"Bz: {measured_field[2]:.3f} uT\n"
-                    f"|B|: {magnitude:.3f} uT\n\n"
-                    "DERIVADA dB/dt\n"
-                    f"dBx/dt: {displayed_derivative[0]:.3f} uT/s\n"
-                    f"dBy/dt: {displayed_derivative[1]:.3f} uT/s\n"
-                    f"dBz/dt: {displayed_derivative[2]:.3f} uT/s\n\n"
-                    "CORRIENTE ESTIMADA\n"
-                    f"MT-X: {received_sample['I_X_est_prom_A']:.3f} A\n"
-                    f"MT-Y: {received_sample['I_Y_est_prom_A']:.3f} A\n\n"
-                    "B fijo: naranja\n"
-                    "X rojo | Y verde | Z azul\n",
-                    va="top", family="monospace", fontsize=9,
-                )
         return ()
 
     animation = FuncAnimation(

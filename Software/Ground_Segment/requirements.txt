@@ -5,5 +5,5 @@ pyserial>=3.5
 
 
 Instalación:
-cd "C:\Users\isaac\OneDrive\Documentos\GitHub\Test-bench-for-ADCS-cubesat-system\Software\python"
+cd "C:\Users\isaac\OneDrive\Documentos\GitHub\Test-bench-for-ADCS-cubesat-system\Software\Ground_Segment"
 python -m pip install -r requirements.txt --upgrade

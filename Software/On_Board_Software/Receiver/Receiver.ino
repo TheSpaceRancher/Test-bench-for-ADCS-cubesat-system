@@ -9,6 +9,8 @@ constexpr float L298N_MAX_CURRENT_A = 2.0f;
 struct TelemetryPacket {
   uint32_t sequence;
   uint32_t timeMs;
+  // These values are already expressed in the calibrated logical axes
+  // by BdotControl; the receiver forwards them without remapping.
   float field[3];
   float fieldDerivative[3];
   float currentAverage[2];
@@ -64,20 +66,21 @@ void loop() {
   portEXIT_CRITICAL(&packetMux);
 
   if (hasPacket) {
+    const float fieldX = packet.field[0];
+    const float fieldY = packet.field[1];
+    const float fieldZ = packet.field[2];
+    const float derivativeX = packet.fieldDerivative[0];
+    const float derivativeY = packet.fieldDerivative[1];
+    const float derivativeZ = packet.fieldDerivative[2];
     const float currentX = constrain(packet.currentAverage[0],
-                                     0.0f, L298N_MAX_CURRENT_A);
+                                     -L298N_MAX_CURRENT_A, L298N_MAX_CURRENT_A);
     const float currentY = constrain(packet.currentAverage[1],
-                                     0.0f, L298N_MAX_CURRENT_A);
-    const float dutyX = constrain(packet.duty[0], 0.0f, 1.0f);
-    const float dutyY = constrain(packet.duty[1], 0.0f, 1.0f);
+                                     -L298N_MAX_CURRENT_A, L298N_MAX_CURRENT_A);
     Serial.printf(
-      "DATOS:t_ms=%lu,Bx_uT=%.3f,By_uT=%.3f,Bz_uT=%.3f,"
+      "DATOS: Bx_uT=%.3f,By_uT=%.3f,Bz_uT=%.3f,"
       "dBx_uT_s=%.3f,dBy_uT_s=%.3f,dBz_uT_s=%.3f,"
-      "I_X_est_prom_A=%.3f,I_Y_est_prom_A=%.3f,"
-      "duty_X=%.4f,duty_Y=%.4f,seq=%lu\n",
-      packet.timeMs, packet.field[0], packet.field[1], packet.field[2],
-      packet.fieldDerivative[0], packet.fieldDerivative[1],
-      packet.fieldDerivative[2], currentX, currentY, dutyX, dutyY,
-      packet.sequence);
+      "I_X_A=%.3f,I_Y_A=%.3f\n",
+      fieldX, fieldY, fieldZ,
+      derivativeX, derivativeY, derivativeZ, currentX, currentY);
   }
 }
